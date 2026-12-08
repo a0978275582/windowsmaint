@@ -87,6 +87,29 @@ function Write-Title {
     Write-Host ('=' * 62) -ForegroundColor DarkCyan
 }
 
+function Select-FromList {
+    # let the user pick items by mouse (Out-GridView multi-select); fall back to
+    # typed numbers if the graphical grid is unavailable. Returns selected objects.
+    param([array]$Items, [string]$Title, [string[]]$Display)
+    if (@($Items).Count -eq 0) { return @() }
+    if (Get-Command Out-GridView -ErrorAction SilentlyContinue) {
+        try {
+            return @($Items | Out-GridView -Title "$Title ─ 用 Ctrl/Shift 複選，選好按 OK；取消則不選" -PassThru)
+        } catch {
+            Write-Host "(圖形選取不可用，改用輸入編號)" -ForegroundColor DarkYellow
+        }
+    }
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        $label = ($Display | ForEach-Object { "$($Items[$i].$_)" }) -join '  |  '
+        Write-Host ("[{0}] {1}" -f ($i + 1), $label)
+    }
+    $sel = Read-Host "輸入編號 (逗號分隔，直接 Enter 取消)"
+    if ([string]::IsNullOrWhiteSpace($sel)) { return @() }
+    $nums = @()
+    foreach ($tok in ($sel -split '[,\s]+')) { $n = 0; if ([int]::TryParse($tok, [ref]$n)) { $nums += $n } }
+    return @(for ($i = 0; $i -lt $Items.Count; $i++) { if ($nums -contains ($i + 1)) { $Items[$i] } })
+}
+
 function Get-FolderSizeMB {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return 0 }
@@ -391,16 +414,12 @@ function Invoke-StartupManager {
     }
     if ($items.Count -eq 0) { Write-Host "沒找到登錄檔 Run 開機項目。"; return }
 
-    $items | Select-Object Index, Hive, Name, Kind, Value | Format-Table -AutoSize | Out-String | Write-Host
     Write-Host "風險: 中。停用後該程式開機不自動啟動 (仍可手動開)。會逐值備份，可還原。" -ForegroundColor Yellow
     if (-not (Test-Admin)) {
         Write-Host "注意: HKLM 項目需要系統管理員權限，一般身分只能停用 HKCU。" -ForegroundColor DarkYellow
     }
-    $sel = Read-Host "輸入要停用的編號 (逗號分隔，直接 Enter 取消)"
-    if ([string]::IsNullOrWhiteSpace($sel)) { Write-Host "已取消。"; return }
-    $nums  = $sel -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ }
-    $picks = @($items | Where-Object { $nums -contains $_.Index })
-    if ($picks.Count -eq 0) { Write-Host "沒有有效的選擇。"; return }
+    $picks = @(Select-FromList -Items $items -Title "選擇要停用的開機啟動項 (可複選)" -Display Hive, Name, Value)
+    if ($picks.Count -eq 0) { Write-Host "沒有選擇，已取消。"; return }
 
     # only handle value kinds we can restore losslessly; skip the rest so we never
     # disable something we cannot faithfully put back
@@ -486,15 +505,11 @@ function Invoke-DisableServices {
     if ($avail.Count -eq 0) { Write-Host "找不到可停用的候選服務。"; return }
 
     foreach ($a in $avail) {
-        Write-Host ("[{0}] {1}  (目前 {2}/{3})" -f $a.Index, $a.Name, $a.Status, $a.Start) -ForegroundColor White
-        Write-Host ("     {0}" -f $a.Desc) -ForegroundColor Gray
+        Write-Host ("  {0}  (目前 {1}/{2})  {3}" -f $a.Name, $a.Status, $a.Start, $a.Desc) -ForegroundColor Gray
     }
     Write-Host "風險: 中-高。停用系統服務可能影響相關功能。會先備份原始啟動類型與狀態，可還原。" -ForegroundColor Yellow
-    $sel = Read-Host "輸入要停用的編號 (逗號分隔，直接 Enter 取消)"
-    if ([string]::IsNullOrWhiteSpace($sel)) { Write-Host "已取消。"; return }
-    $nums     = $sel -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ }
-    $toChange = @($avail | Where-Object { $nums -contains $_.Index })
-    if ($toChange.Count -eq 0) { Write-Host "沒有有效的選擇。"; return }
+    $toChange = @(Select-FromList -Items $avail -Title "選擇要停用的服務 (可複選)" -Display Name, Desc)
+    if ($toChange.Count -eq 0) { Write-Host "沒有選擇，已取消。"; return }
 
     Write-Host "`n將停用 (並停止) 下列服務:"
     foreach ($a in $toChange) {
@@ -608,16 +623,12 @@ function Invoke-Debloat {
 
     foreach ($a in $avail) {
         $tag = if ($a.HasLocalData) { ' [可能有本機資料]' } else { '' }
-        Write-Host ("[{0}] {1}{2}" -f $a.Index, $a.Desc, $tag) -ForegroundColor White
-        Write-Host ("     {0}" -f $a.Id) -ForegroundColor Gray
+        Write-Host ("  {0}{1}  ({2})" -f $a.Desc, $tag, $a.Id) -ForegroundColor Gray
     }
     Write-Host "風險: 中。移除的是『目前使用者』的這些 App，無法自動還原。" -ForegroundColor Yellow
     Write-Host "重裝需從 Microsoft Store 或 winget。標示『本機資料』者請先自行備份。已記錄移除清單供參考。" -ForegroundColor Yellow
-    $sel = Read-Host "輸入要移除的編號 (逗號分隔，直接 Enter 取消)"   # no 'all' shortcut by design
-    if ([string]::IsNullOrWhiteSpace($sel)) { Write-Host "已取消。"; return }
-    $nums  = $sel -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ }
-    $picks = @($avail | Where-Object { $nums -contains $_.Index })
-    if ($picks.Count -eq 0) { Write-Host "沒有有效的選擇。"; return }
+    $picks = @(Select-FromList -Items $avail -Title "選擇要移除的軟體 (可複選)" -Display Desc, Id)
+    if ($picks.Count -eq 0) { Write-Host "沒有選擇，已取消。"; return }
 
     Write-Host "`n即將移除 (無法自動還原):" -ForegroundColor Yellow
     foreach ($p in $picks) {
@@ -845,11 +856,9 @@ function Invoke-OrphanScan {
     if (-not $inventoryOk) {
         Write-Host "已安裝清單偏少、可能不完整，為避免誤刪只報告、不開放刪除。" -ForegroundColor DarkYellow; return
     }
-    $sel = Read-Host "輸入要丟回收筒的編號 (逗號分隔)，直接 Enter 只看報告不刪 (無『全部』選項)"
-    if ([string]::IsNullOrWhiteSpace($sel)) { Write-Host "只報告，未刪除任何東西。" -ForegroundColor Green; return }
-    $nums = @()
-    foreach ($tok in ($sel -split '[,\s]+')) { $n = 0; if ([int]::TryParse($tok, [ref]$n)) { $nums += $n } }
-    $picks = @($cands | Where-Object { $nums -contains $_.Index })
+    Write-Host "接著勾選/輸入要刪的項目；不刪就直接取消視窗或按 Enter。標『只報告』(驅動/系統/共用)的即使選了也不會刪。" -ForegroundColor Gray
+    $picks = @(Select-FromList -Items $cands -Title "勾選要丟回收筒的資料夾 (可複選)" -Display SizeMB, LastWrite, Path)
+    if (@($picks).Count -eq 0) { Write-Host "只報告，未刪除任何東西。" -ForegroundColor Green; return }
     $refused = @($picks | Where-Object { $_.Protected })
     foreach ($r in $refused) { Write-Host ("拒絕刪除(只報告項目): {0}" -f $r.Path) -ForegroundColor DarkYellow }
     $picks = @($picks | Where-Object { -not $_.Protected })
@@ -946,13 +955,9 @@ function Invoke-SoftwareInstall {
     $slugs = @()
     switch ($mode) {
         '1' {
-            for ($i = 0; $i -lt $catalog.Count; $i++) {
-                Write-Host ("[{0}] {1}  ({2})" -f ($i + 1), $catalog[$i].Name, $catalog[$i].Slug)
-            }
-            $sel = Read-Host "輸入要安裝的編號 (逗號分隔)"
-            $nums = @()
-            foreach ($tok in ($sel -split '[,\s]+')) { $n = 0; if ([int]::TryParse($tok, [ref]$n)) { $nums += $n } }
-            $slugs = @(for ($i = 0; $i -lt $catalog.Count; $i++) { if ($nums -contains ($i + 1)) { $catalog[$i].Slug } })
+            $catObjs = $catalog | ForEach-Object { [pscustomobject]@{ '軟體' = $_.Name; 'Slug' = $_.Slug } }
+            $picked  = @(Select-FromList -Items $catObjs -Title "選擇要安裝/更新的軟體 (可複選)" -Display '軟體', 'Slug')
+            $slugs   = @($picked | ForEach-Object { $_.Slug })
         }
         '2' {
             if ($saved.Count -eq 0) { Write-Host "尚無上次紀錄。"; return }
