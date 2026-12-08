@@ -88,17 +88,78 @@ function Write-Title {
 }
 
 function Select-FromList {
-    # let the user pick items by mouse (Out-GridView multi-select); fall back to
-    # typed numbers if the graphical grid is unavailable. Returns selected objects.
+    # let the user TICK items in a checkbox window (clickable boxes), with graceful
+    # fallbacks to Out-GridView then typed numbers. Returns the selected objects.
     param([array]$Items, [string]$Title, [string[]]$Display)
     if (@($Items).Count -eq 0) { return @() }
-    if (Get-Command Out-GridView -ErrorAction SilentlyContinue) {
-        try {
-            return @($Items | Out-GridView -Title "$Title ─ 用 Ctrl/Shift 複選，選好按 OK；取消則不選" -PassThru)
-        } catch {
-            Write-Host "(圖形選取不可用，改用輸入編號)" -ForegroundColor DarkYellow
+
+    # --- primary: Windows Forms checkbox dialog (clickable tick boxes) ---
+    $guiOk = $false; $res = $null; $checked = @(); $form = $null
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        $form = New-Object System.Windows.Forms.Form
+        $form.Text = $Title
+        $form.StartPosition = 'CenterScreen'
+        $form.ClientSize = New-Object System.Drawing.Size(640, 480)
+        $form.MinimumSize = New-Object System.Drawing.Size(520, 420)
+        $form.TopMost = $true
+        $form.MinimizeBox = $false
+        $form.MaximizeBox = $false
+
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Text = '勾選要處理的項目後，按「確定」；不選就按「取消」。'
+        $lbl.Location = New-Object System.Drawing.Point(10, 8)
+        $lbl.Size = New-Object System.Drawing.Size(620, 20)
+        $form.Controls.Add($lbl)
+
+        $clb = New-Object System.Windows.Forms.CheckedListBox
+        $clb.Location = New-Object System.Drawing.Point(10, 32)
+        $clb.Size = New-Object System.Drawing.Size(620, 398)
+        $clb.Anchor = 'Top,Bottom,Left,Right'
+        $clb.CheckOnClick = $true
+        $clb.HorizontalScrollbar = $true
+        foreach ($it in $Items) {
+            $text = ($Display | ForEach-Object { "$($it.$_)" }) -join '  |  '
+            [void]$clb.Items.Add($text)
         }
+        $form.Controls.Add($clb)
+
+        $ok = New-Object System.Windows.Forms.Button
+        $ok.Text = '確定'; $ok.Size = New-Object System.Drawing.Size(90, 30)
+        $ok.Location = New-Object System.Drawing.Point(440, 440)
+        $ok.Anchor = 'Bottom,Right'; $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $form.Controls.Add($ok)
+
+        $cancel = New-Object System.Windows.Forms.Button
+        $cancel.Text = '取消'; $cancel.Size = New-Object System.Drawing.Size(90, 30)
+        $cancel.Location = New-Object System.Drawing.Point(540, 440)
+        $cancel.Anchor = 'Bottom,Right'; $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $form.Controls.Add($cancel)
+
+        $form.AcceptButton = $ok
+        $form.CancelButton = $cancel
+
+        $res = $form.ShowDialog()
+        $checked = @($clb.CheckedIndices)
+        $guiOk = $true
+    } catch {
+        Write-Host "(勾選視窗不可用，改用其他方式: $($_.Exception.Message))" -ForegroundColor DarkYellow
+    } finally {
+        if ($form) { $form.Dispose() }
     }
+    if ($guiOk) {
+        if ($res -ne [System.Windows.Forms.DialogResult]::OK) { return @() }
+        return @(foreach ($idx in $checked) { $Items[$idx] })
+    }
+
+    # --- fallback 1: Out-GridView ---
+    if (Get-Command Out-GridView -ErrorAction SilentlyContinue) {
+        try { return @($Items | Out-GridView -Title "$Title ─ Ctrl/Shift 複選，按 OK；取消則不選" -PassThru) }
+        catch { Write-Host "(圖形選取不可用，改用輸入編號)" -ForegroundColor DarkYellow }
+    }
+
+    # --- fallback 2: typed numbers ---
     for ($i = 0; $i -lt $Items.Count; $i++) {
         $label = ($Display | ForEach-Object { "$($Items[$i].$_)" }) -join '  |  '
         Write-Host ("[{0}] {1}" -f ($i + 1), $label)
