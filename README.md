@@ -30,7 +30,7 @@
 ### 方法 A：git clone（建議，備份會留存）
 
 ```powershell
-git clone https://github.com/<你的帳號>/perf-tune.git
+git clone https://github.com/a0978275582/perf-tune.git
 cd perf-tune
 powershell -ExecutionPolicy Bypass -File .\perf-tune.ps1
 ```
@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File .\perf-tune.ps1
 
 ```powershell
 $dir = "$HOME\perf-tune"; New-Item -ItemType Directory -Force $dir | Out-Null
-irm "https://raw.githubusercontent.com/<你的帳號>/perf-tune/main/perf-tune.ps1" -OutFile "$dir\perf-tune.ps1"
+irm "https://raw.githubusercontent.com/a0978275582/perf-tune/main/perf-tune.ps1" -OutFile "$dir\perf-tune.ps1"
 powershell -ExecutionPolicy Bypass -File "$dir\perf-tune.ps1"
 ```
 
