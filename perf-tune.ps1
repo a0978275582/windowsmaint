@@ -8,6 +8,10 @@
   a backup BEFORE applying and can be restored from the .\backup folder.
   Some actions CANNOT be undone and are labeled as such: cleaning temp files,
   emptying the Recycle Bin, flushing DNS, and removing apps (debloat).
+  Scanning for leftover folders only reports by default; chosen items are sent
+  to the Recycle Bin when possible (large folders or a disabled bin may delete
+  permanently) and removal is disabled in non-interactive sessions.
+  Installing/updating software via Ninite cannot be undone from the restore menu.
   Every change asks for confirmation; risky items are off by default.
 .PARAMETER ReportOnly
   Run the diagnosis once and exit (no menu). Useful for logging.
@@ -32,6 +36,25 @@ $script:RunKeys = @{
 }
 # registry value kinds we can back up and restore without data loss
 $script:SafeKinds = @('String', 'ExpandString')
+# folder names in install locations that are system/shared/driver and must never
+# be treated as "leftover software" by the orphan scan
+$script:OrphanSkipNames = @(
+    'Common Files', 'Microsoft', 'Microsoft.NET', 'Microsoft Shared', 'Microsoft OneDrive',
+    'Microsoft SDKs', 'Internet Explorer', 'Windows Defender', 'Windows NT', 'WindowsApps',
+    'WindowsPowerShell', 'ModifiableWindowsApps', 'Windows Mail', 'Windows Media Player',
+    'Windows Photo Viewer', 'Windows Portable Devices', 'Windows Sidebar', 'Windows Security',
+    'Reference Assemblies', 'Uninstall Information', 'dotnet', 'MSBuild', 'Windows Kits',
+    'Package Cache', 'Packages', 'Temp', 'Intel', 'NVIDIA Corporation', 'AMD', 'Realtek',
+    'Application Verifier'
+)
+# folder names that look like drivers/system/hardware components: the orphan scan may
+# LIST them but must never offer them for deletion (report-only)
+$script:OrphanProtectNames = @(
+    'driver', 'Windows', 'Microsoft', 'Intel', 'NVIDIA', 'AMD', 'Realtek', 'Synaptics',
+    'DIFX', 'Defender', 'WSL', 'Dell', 'HP', 'Lenovo', 'ASUS', 'Qualcomm', 'Conexant',
+    'Elan', 'Waves', 'Dolby', 'Killer', 'Broadcom', 'Logitech', 'Logi', 'Dolby', 'ATI',
+    'Common Files', 'WindowsPowerShell', 'dotnet'
+)
 
 # --------------------------------------------------------------------------
 # helpers
@@ -67,8 +90,8 @@ function Write-Title {
 function Get-FolderSizeMB {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return 0 }
-    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue |
-            Measure-Object -Property Length -Sum).Sum
+    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue |
+            Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
     if (-not $sum) { return 0 }
     [math]::Round(($sum / 1MB), 1)
 }
@@ -77,7 +100,8 @@ function Move-Replace {
     # replace destination with source as atomically as Windows allows (same-volume rename)
     param([string]$Source, [string]$Destination)
     if (Test-Path -LiteralPath $Destination) {
-        [System.IO.File]::Replace($Source, $Destination, $null)
+        # [NullString]::Value passes a real .NET null; a bare $null can bind as "" on a string param
+        [System.IO.File]::Replace($Source, $Destination, [NullString]::Value)
     } else {
         Move-Item -LiteralPath $Source -Destination $Destination -Force
     }
@@ -87,16 +111,24 @@ function Write-TextBackup {
     # write text then atomically replace the target; unique temp name avoids collisions
     param([string]$Path, [string]$Content)
     $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
-    Set-Content -LiteralPath $tmp -Value $Content -Encoding UTF8
-    Move-Replace -Source $tmp -Destination $Path
+    try {
+        Set-Content -LiteralPath $tmp -Value $Content -Encoding UTF8
+        Move-Replace -Source $tmp -Destination $Path
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Write-CsvBackup {
     # write a CSV then atomically replace; caller projects rows to fixed columns first
     param($Rows, [string]$Path)
     $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
-    $Rows | Export-Csv -LiteralPath $tmp -NoTypeInformation -Encoding UTF8
-    Move-Replace -Source $tmp -Destination $Path
+    try {
+        $Rows | Export-Csv -LiteralPath $tmp -NoTypeInformation -Encoding UTF8
+        Move-Replace -Source $tmp -Destination $Path
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Remove-TreeNoReparse {
@@ -123,6 +155,70 @@ function Test-ReparsePath {
     param([string]$Path)
     $it = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     return ($it -and ($it.Attributes -band [IO.FileAttributes]::ReparsePoint))
+}
+
+function ConvertTo-NameKey {
+    # normalize a name for fuzzy matching: letters/digits only, lowercase
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    ($Text -replace '[^\p{L}\p{Nd}]', '').ToLowerInvariant()
+}
+
+function Move-DirToRecycleBin {
+    # send a FOLDER to the Recycle Bin (best effort; caller pre-validates the path).
+    # NOTE: not guaranteed recoverable -- oversized items or a disabled bin delete permanently.
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw "不是資料夾或已不存在: $Path" }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($Path, 'OnlyErrorDialogs', 'SendToRecycleBin')
+}
+
+function Test-ProtectedName {
+    # true when a folder name looks like a driver / system / hardware-vendor component
+    # that must never be offered for deletion (report-only)
+    param([string]$Name)
+    $k = ConvertTo-NameKey $Name
+    foreach ($w in $script:OrphanProtectNames) {
+        $pk = ConvertTo-NameKey $w
+        if ($pk -and ($k -eq $pk -or $k.Contains($pk))) { return $true }
+    }
+    return $false
+}
+
+function Get-InstalledSignatures {
+    # normalized name/publisher tokens that indicate an installed program
+    $set = New-Object 'System.Collections.Generic.HashSet[string]'
+    $addName = {
+        param($s)
+        $k = ConvertTo-NameKey $s
+        if ($k.Length -ge 3) { [void]$set.Add($k) }
+    }
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($k in $keys) {
+        Get-ItemProperty $k -ErrorAction SilentlyContinue | ForEach-Object {
+            & $addName $_.DisplayName
+            & $addName $_.Publisher
+            if ($_.InstallLocation) { & $addName (Split-Path $_.InstallLocation -Leaf) }
+        }
+    }
+    try { Get-AppxPackage -ErrorAction SilentlyContinue | ForEach-Object { & $addName $_.Name; & $addName $_.PublisherDisplayName } } catch { }
+    return , $set   # comma keeps the HashSet from being unrolled by PowerShell
+}
+
+function Test-KnownFolder {
+    # true when a folder name matches something in the installed-signature set
+    param([string]$FolderName, $SigSet)
+    $n = ConvertTo-NameKey $FolderName
+    if ($n.Length -lt 3) { return $true }          # too short to judge -> leave alone
+    if ($SigSet.Contains($n)) { return $true }
+    foreach ($s in $SigSet) {
+        if ($s.Length -ge 4 -and ($s.Contains($n) -or $n.Contains($s))) { return $true }
+    }
+    return $false
 }
 
 # --------------------------------------------------------------------------
@@ -628,7 +724,7 @@ function Invoke-Restore {
                     try {
                         Set-Service -Name $r.Name -StartupType $mode -ErrorAction Stop
                         # restore delayed-auto-start flag explicitly for Automatic services
-                        if (($mode -eq 'Automatic') -and ($r.PSObject.Properties.Name -contains 'Delayed')) {
+                        if (($mode -eq 'Automatic') -and ($r.PSObject.Properties.Name -contains 'Delayed') -and ($r.Delayed -eq 'True' -or $r.Delayed -eq 'False')) {
                             $startArg = if ($r.Delayed -eq 'True') { 'delayed-auto' } else { 'auto' }
                             & sc.exe config $r.Name start= $startArg | Out-Null
                             if ($LASTEXITCODE -ne 0) { Write-Host ("  ({0} 延遲啟動旗標設定回傳非 0)" -f $r.Name) -ForegroundColor DarkYellow }
@@ -675,7 +771,258 @@ function Invoke-Restore {
         Write-Host "注意: 曾移除的預裝軟體無法自動還原，需從 Microsoft Store 或 winget 重裝 (清單見 removed-apps.txt)。" -ForegroundColor DarkYellow
     }
 
+    if (Test-Path (Join-Path $script:BackupDir 'orphans-removed.txt')) {
+        Write-Host "注意: orphans-removed.txt 只是過去刪除的『紀錄』。若當時成功送入回收筒且未清空，可到回收筒還原；本功能無法自動還原。" -ForegroundColor DarkYellow
+    }
+
     Write-Host "還原完成。部分項目需登出或重開機才完全生效。"
+}
+
+# --------------------------------------------------------------------------
+# [10] scan for leftover folders of uninstalled software (report; delete -> Recycle Bin)
+# --------------------------------------------------------------------------
+function Invoke-OrphanScan {
+    Write-Title "掃描已移除軟體的殘留資料夾 (疑似，需人工判斷)"
+    Write-Host "原理: 比對『已安裝程式/發行者清單』與常見安裝位置的最上層資料夾，列出對不上的『疑似殘留』。" -ForegroundColor Gray
+    Write-Host "⚠ 這是猜測，一定會有誤判。預設只報告；要刪只能逐個選號(無『全部』)，丟回收筒(非100%保證:過大或停用回收筒會永久刪)。驅動/系統/共用路徑只報告不給刪。" -ForegroundColor Yellow
+
+    # roots to scan. Machine-wide roots (Program Files / ProgramData) hold drivers and
+    # shared components, so their candidates are report-only; only per-user roots can be deleted.
+    $rootDefs = @(
+        @{ Raw = $env:ProgramFiles;                        Machine = $true },
+        @{ Raw = ${env:ProgramFiles(x86)};                 Machine = $true },
+        @{ Raw = $env:ProgramData;                         Machine = $true },
+        @{ Raw = $env:LOCALAPPDATA;                        Machine = $false },
+        @{ Raw = $env:APPDATA;                             Machine = $false },
+        @{ Raw = (Join-Path $env:LOCALAPPDATA 'Programs'); Machine = $false }
+    )
+    $roots = @()
+    $seenRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rd in $rootDefs) {
+        if (-not $rd.Raw) { continue }
+        $full = $null
+        try { $full = (Resolve-Path -LiteralPath $rd.Raw -ErrorAction Stop).Path } catch { continue }
+        if ($seenRoots.Add($full.TrimEnd('\'))) { $roots += [pscustomobject]@{ Path = $full; Machine = $rd.Machine } }
+    }
+
+    Write-Host "`n建立已安裝清單中..."
+    $sigs = Get-InstalledSignatures
+    $inventoryOk = ($sigs.Count -ge 20)   # too few -> inventory likely incomplete; do not offer deletion
+    $skip = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($w in $script:OrphanSkipNames) { [void]$skip.Add((ConvertTo-NameKey $w)) }
+
+    Write-Host "掃描資料夾並計算大小中 (只看最上層，稍候)..."
+    $cands = @()
+    foreach ($r in $roots) {
+        Get-ChildItem -LiteralPath $r.Path -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }   # skip junctions
+            $norm = ConvertTo-NameKey $_.Name
+            if ($skip.Contains($norm)) { return }
+            if (Test-KnownFolder -FolderName $_.Name -SigSet $sigs) { return }
+            $cands += [pscustomobject]@{
+                Index = 0; Name = $_.Name; Path = $_.FullName
+                Protected = ($r.Machine -or (Test-ProtectedName $_.Name))   # machine-wide roots -> report-only
+                SizeMB = (Get-FolderSizeMB $_.FullName)
+                LastWrite = $_.LastWriteTime.ToString('yyyy-MM-dd')
+            }
+        }
+    }
+    if ($cands.Count -eq 0) { Write-Host "`n沒有找到明顯的疑似殘留資料夾。" -ForegroundColor Green; return }
+
+    $cands = @($cands | Sort-Object SizeMB -Descending)
+    for ($i = 0; $i -lt $cands.Count; $i++) { $cands[$i].Index = $i + 1 }
+    Write-Host ("`n找到 {0} 個疑似殘留 (依大小排序):" -f $cands.Count) -ForegroundColor Yellow
+    $cands | Select-Object Index,
+        @{ n = '大小(MB)'; e = { $_.SizeMB } },
+        @{ n = '最後修改'; e = { $_.LastWrite } },
+        @{ n = '可刪'; e = { if ($_.Protected) { '只報告' } else { '可選刪' } } },
+        Path | Format-Table -AutoSize | Out-String | Write-Host
+    Write-Host "⚠ 再次提醒: 清單一定含誤判。標『只報告』(驅動/系統/共用)不開放刪除；不確定的『不要刪』。" -ForegroundColor Yellow
+
+    if (-not [Environment]::UserInteractive) {
+        Write-Host "非互動工作階段，為安全起見只報告、不刪除。" -ForegroundColor DarkYellow; return
+    }
+    if (-not $inventoryOk) {
+        Write-Host "已安裝清單偏少、可能不完整，為避免誤刪只報告、不開放刪除。" -ForegroundColor DarkYellow; return
+    }
+    $sel = Read-Host "輸入要丟回收筒的編號 (逗號分隔)，直接 Enter 只看報告不刪 (無『全部』選項)"
+    if ([string]::IsNullOrWhiteSpace($sel)) { Write-Host "只報告，未刪除任何東西。" -ForegroundColor Green; return }
+    $nums = @()
+    foreach ($tok in ($sel -split '[,\s]+')) { $n = 0; if ([int]::TryParse($tok, [ref]$n)) { $nums += $n } }
+    $picks = @($cands | Where-Object { $nums -contains $_.Index })
+    $refused = @($picks | Where-Object { $_.Protected })
+    foreach ($r in $refused) { Write-Host ("拒絕刪除(只報告項目): {0}" -f $r.Path) -ForegroundColor DarkYellow }
+    $picks = @($picks | Where-Object { -not $_.Protected })
+    if (@($picks).Count -eq 0) { Write-Host "沒有可刪除的有效選擇。"; return }
+
+    Write-Host "`n即將丟到『資源回收筒』(通常可救回，但過大或停用回收筒時可能永久刪):"
+    foreach ($p in $picks) { Write-Host ("  - {0}  ({1} MB)" -f $p.Path, $p.SizeMB) }
+    if (-not (Confirm-Action "確定把上列資料夾丟到資源回收筒?")) { Write-Host "已取消，未刪除。"; return }
+
+    Ensure-Backup
+    $log = Join-Path $script:BackupDir 'orphans-removed.txt'
+    $ok = 0; $bad = 0; $skipped = 0; $logfail = 0
+    foreach ($p in $picks) {
+        # re-validate just before deleting (guard against time-of-check/time-of-use changes)
+        if (-not (Test-Path -LiteralPath $p.Path -PathType Container)) {
+            Write-Host ("略過(已不存在或非資料夾): {0}" -f $p.Path) -ForegroundColor DarkYellow; $skipped++; continue
+        }
+        if (Test-ReparsePath $p.Path) {
+            Write-Host ("略過(已變成連結/重新解析點): {0}" -f $p.Path) -ForegroundColor DarkYellow; $skipped++; continue
+        }
+        $moved = $false
+        try { Move-DirToRecycleBin -Path $p.Path; $moved = $true }
+        catch { Write-Host ("失敗 {0}: {1}" -f $p.Path, $_.Exception.Message) -ForegroundColor Red; $bad++ }
+        if ($moved) {
+            Write-Host ("已刪除(通常在回收筒；若回收筒停用/過大則為永久刪除): {0}" -f $p.Path) -ForegroundColor Green
+            $ok++
+            try { Add-Content -Path $log -Value ("{0}  {1}  ({2} MB)" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $p.Path, $p.SizeMB) }
+            catch { Write-Host ("  (寫入紀錄失敗: {0})" -f $_.Exception.Message) -ForegroundColor DarkYellow; $logfail++ }
+        }
+    }
+    Write-Host ("完成。刪除 {0}、失敗 {1}、略過 {2}、紀錄失敗 {3}。回收筒可檢視/還原 (紀錄見 {4})。" -f $ok, $bad, $skipped, $logfail, $log) -ForegroundColor Cyan
+}
+
+# --------------------------------------------------------------------------
+# [11] install / update common software via Ninite
+# --------------------------------------------------------------------------
+function Invoke-SoftwareInstall {
+    Write-Title "相關軟體安裝 (透過 Ninite)"
+    Write-Host "說明: 用 Ninite 一次安裝/更新多個常用軟體 (自動抓最新版、自動拒絕工具列)。" -ForegroundColor Gray
+    Write-Host "⚠ 會從 ninite.com 下載並執行一支安裝程式 .exe；需連網，可能跳出 UAC。" -ForegroundColor Yellow
+
+    # Ninite URL slugs (lowercase names joined by '-' -> https://ninite.com/<combo>/ninite.exe)
+    $catalog = @(
+        @{ Slug = 'chrome';          Name = 'Google Chrome' },
+        @{ Slug = 'firefox';         Name = 'Mozilla Firefox' },
+        @{ Slug = 'brave';           Name = 'Brave' },
+        @{ Slug = 'vlc';             Name = 'VLC' },
+        @{ Slug = '7zip';            Name = '7-Zip' },
+        @{ Slug = 'spotify';         Name = 'Spotify' },
+        @{ Slug = 'discord';         Name = 'Discord' },
+        @{ Slug = 'zoom';            Name = 'Zoom' },
+        @{ Slug = 'notepadplusplus'; Name = 'Notepad++' },
+        @{ Slug = 'vscode';          Name = 'VS Code' },
+        @{ Slug = 'git';             Name = 'Git' },
+        @{ Slug = 'python';          Name = 'Python' },
+        @{ Slug = 'nodejs';          Name = 'Node.js (LTS)' },
+        @{ Slug = 'filezilla';       Name = 'FileZilla' },
+        @{ Slug = 'putty';           Name = 'PuTTY' },
+        @{ Slug = 'winscp';          Name = 'WinSCP' },
+        @{ Slug = 'gimp';            Name = 'GIMP' },
+        @{ Slug = 'inkscape';        Name = 'Inkscape' },
+        @{ Slug = 'audacity';        Name = 'Audacity' },
+        @{ Slug = 'handbrake';       Name = 'HandBrake' },
+        @{ Slug = 'sharex';          Name = 'ShareX' },
+        @{ Slug = 'greenshot';       Name = 'Greenshot' },
+        @{ Slug = 'libreoffice';     Name = 'LibreOffice' },
+        @{ Slug = 'foxit';           Name = 'Foxit Reader' },
+        @{ Slug = 'sumatrapdf';      Name = 'SumatraPDF' },
+        @{ Slug = 'thunderbird';     Name = 'Thunderbird' },
+        @{ Slug = 'keepass2';        Name = 'KeePass 2' },
+        @{ Slug = 'everything';      Name = 'Everything (檔案搜尋)' },
+        @{ Slug = 'teamviewer15';    Name = 'TeamViewer 15' },
+        @{ Slug = 'malwarebytes';    Name = 'Malwarebytes' },
+        @{ Slug = 'dropbox';         Name = 'Dropbox' },
+        @{ Slug = 'googledrivefordesktop'; Name = 'Google Drive' },
+        @{ Slug = 'steam';           Name = 'Steam' }
+    )
+    Ensure-Backup
+    $cfg = Join-Path $script:BackupDir 'ninite-apps.txt'
+    $saved = @()
+    if (Test-Path $cfg) { $saved = @(Get-Content $cfg -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.Trim() }) }
+
+    Write-Host ""
+    Write-Host "  [1] 選擇軟體並安裝"
+    if ($saved.Count -gt 0) {
+        Write-Host ("  [2] 更新上次選的軟體 → 重新抓最新版  ({0})" -f ($saved -join ', '))
+    } else {
+        Write-Host "  [2] 更新上次選的軟體 (尚無紀錄)"
+    }
+    Write-Host "  [3] 貼自訂 Ninite 網址"
+    Write-Host "  [0] 返回"
+    $mode = Read-Host "請選擇"
+
+    $slugs = @()
+    switch ($mode) {
+        '1' {
+            for ($i = 0; $i -lt $catalog.Count; $i++) {
+                Write-Host ("[{0}] {1}  ({2})" -f ($i + 1), $catalog[$i].Name, $catalog[$i].Slug)
+            }
+            $sel = Read-Host "輸入要安裝的編號 (逗號分隔)"
+            $nums = @()
+            foreach ($tok in ($sel -split '[,\s]+')) { $n = 0; if ([int]::TryParse($tok, [ref]$n)) { $nums += $n } }
+            $slugs = @(for ($i = 0; $i -lt $catalog.Count; $i++) { if ($nums -contains ($i + 1)) { $catalog[$i].Slug } })
+        }
+        '2' {
+            if ($saved.Count -eq 0) { Write-Host "尚無上次紀錄。"; return }
+            $slugs = $saved
+        }
+        '3' {
+            $url = Read-Host "貼上 Ninite 網址 (例如 https://ninite.com/chrome-vlc/ninite.exe)"
+            if ($url -match '^https://ninite\.com/([A-Za-z0-9.\-]+)/(ninite\.exe)?$') {
+                $slugs = $Matches[1] -split '-' | Where-Object { $_ }
+            } else {
+                Write-Host "網址格式不正確，應像 https://ninite.com/chrome-vlc/ninite.exe" -ForegroundColor Red; return
+            }
+        }
+        default { return }
+    }
+    $slugs = @($slugs | Where-Object { $_ -match '^[A-Za-z0-9]+$' } | Select-Object -Unique)
+    if (@($slugs).Count -eq 0) { Write-Host "沒有選擇任何軟體。"; return }
+
+    $combo = ($slugs -join '-')
+    $niniteUrl = "https://ninite.com/$combo/ninite.exe"
+    Write-Host "`n將從以下網址下載 Ninite 安裝檔:"
+    Write-Host ("  $niniteUrl") -ForegroundColor Cyan
+    Write-Host ("軟體: {0}" -f ($slugs -join ', '))
+    if (-not (Confirm-Action "下載並執行? (會把上列軟體裝/更新到最新版)")) { Write-Host "已取消。"; return }
+
+    $dest = Join-Path $env:TEMP ("ninite-{0}.exe" -f ([guid]::NewGuid().ToString('N')))
+    $prevTls  = [Net.ServicePointManager]::SecurityProtocol
+    $prevProg = $ProgressPreference
+    try {
+        Write-Host "下載中..."
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        try { Invoke-WebRequest -Uri $niniteUrl -OutFile $dest -UseBasicParsing -ErrorAction Stop }
+        catch { Write-Host ("下載失敗: {0}" -f $_.Exception.Message) -ForegroundColor Red; return }
+
+        if (-not (Test-Path -LiteralPath $dest) -or ((Get-Item -LiteralPath $dest).Length -lt 10000)) {
+            Write-Host "下載的檔案異常(太小)，可能是軟體代碼錯誤，已中止。" -ForegroundColor Red; return
+        }
+        # verify the installer's Authenticode signature BEFORE running it
+        $sig = Get-AuthenticodeSignature -LiteralPath $dest
+        if ($sig.Status -ne 'Valid') {
+            Write-Host ("下載檔數位簽章無效 ({0})，為安全起見中止、不執行。" -f $sig.Status) -ForegroundColor Red; return
+        }
+        $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '(未知)' }
+        Write-Host ("數位簽章有效。簽署者: {0}" -f $subject) -ForegroundColor Gray
+        if ($subject -notmatch '(?i)ninite|secure by design') {
+            Write-Host "⚠ 簽署者看起來不像 Ninite(通常含 'Ninite' 或 'Secure By Design')，請特別確認後再繼續。" -ForegroundColor Red
+        }
+        if (-not (Confirm-Action "確認上面簽署者看起來是 Ninite 後才執行?")) { Write-Host "已取消，未執行。"; return }
+
+        Write-Host "執行 Ninite 安裝檔 (依畫面/UAC 進行，安裝會在背景自動完成)..." -ForegroundColor Cyan
+        try {
+            $proc = Start-Process -FilePath $dest -PassThru -Wait -ErrorAction Stop
+            $col = if ($proc.ExitCode -eq 0) { 'Green' } else { 'Yellow' }
+            Write-Host ("Ninite 已結束 (exit {0})。" -f $proc.ExitCode) -ForegroundColor $col
+            if ($proc.ExitCode -eq 0) {
+                # remember this selection only after a successful run, so [2] can re-run it as an update
+                Write-TextBackup -Path $cfg -Content ($slugs -join "`r`n")
+                Write-Host "已記住這次清單，下次進本功能選 [2] 即可一鍵更新。" -ForegroundColor Cyan
+            } else {
+                Write-Host "安裝未回傳成功，未更新記住的清單。" -ForegroundColor DarkYellow
+            }
+        } catch {
+            Write-Host ("執行失敗: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        }
+    } finally {
+        [Net.ServicePointManager]::SecurityProtocol = $prevTls
+        $ProgressPreference = $prevProg
+        Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # --------------------------------------------------------------------------
@@ -690,20 +1037,51 @@ function Show-Menu {
     }
     Write-Host "備份位置: $script:BackupDir"
     Write-Host ""
-    Write-Host "  [1] 執行診斷報告 (唯讀)"
-    Write-Host "  --- 安全調整 (低風險) ---"     -ForegroundColor DarkGreen
-    Write-Host "  [2] 電源方案 → 高效能"
-    Write-Host "  [3] 清理暫存檔 + 回收筒"
-    Write-Host "  [4] 開機啟動項管理"
-    Write-Host "  [5] 清除 DNS 快取"
-    Write-Host "  --- 進階調整 (有風險) ---"      -ForegroundColor DarkYellow
-    Write-Host "  [6] 停用非必要服務"
-    Write-Host "  [7] 視覺效果 → 最佳效能"
-    Write-Host "  [8] 移除預裝軟體/遊戲 (debloat)"
-    Write-Host "  --- 其他 ---"
-    Write-Host "  [9] 還原先前變更"
+    Write-Host "  [1] 系統診斷報告 (唯讀)"
+    Write-Host "  [2] 效能調整  ▶  (電源/暫存/啟動項/DNS/服務/視覺效果)"
+    Write-Host "  [3] 軟體管理  ▶  (安裝更新/移除預裝/殘留清理)"
+    Write-Host "  [4] 還原先前變更"
     Write-Host "  [0] 離開"
     Write-Host ""
+}
+
+function Invoke-SubMenu {
+    # generic two-level submenu runner; each item is @{ Key; Label; Action = <scriptblock> }
+    param([string]$Title, [array]$Items)
+    do {
+        Write-Title $Title
+        foreach ($it in $Items) { Write-Host ("  [{0}] {1}" -f $it.Key, $it.Label) }
+        Write-Host "  [0] 返回上層"
+        Write-Host ""
+        $c = Read-Host "請選擇"
+        if ($c -eq '0') { return }
+        $match = $Items | Where-Object { $_.Key -eq $c } | Select-Object -First 1
+        if ($match) {
+            try { & $match.Action } catch { Write-Host ("發生錯誤: {0}" -f $_.Exception.Message) -ForegroundColor Red }
+            Write-Host ""; Read-Host "按 Enter 繼續" | Out-Null
+        } else {
+            Write-Host "無效的選項。" -ForegroundColor Red
+        }
+    } while ($true)
+}
+
+function Invoke-PerfMenu {
+    Invoke-SubMenu -Title "效能調整" -Items @(
+        @{ Key = '1'; Label = '電源方案 → 高效能';         Action = { Invoke-PowerHighPerf } },
+        @{ Key = '2'; Label = '清理暫存檔 + 回收筒';        Action = { Invoke-CleanTemp } },
+        @{ Key = '3'; Label = '開機啟動項管理';             Action = { Invoke-StartupManager } },
+        @{ Key = '4'; Label = '清除 DNS 快取';              Action = { Invoke-FlushDns } },
+        @{ Key = '5'; Label = '停用非必要服務 (進階)';      Action = { Invoke-DisableServices } },
+        @{ Key = '6'; Label = '視覺效果 → 最佳效能 (進階)'; Action = { Invoke-VisualEffects } }
+    )
+}
+
+function Invoke-SoftwareMenu {
+    Invoke-SubMenu -Title "軟體管理" -Items @(
+        @{ Key = '1'; Label = '相關軟體安裝/更新 (Ninite)';        Action = { Invoke-SoftwareInstall } },
+        @{ Key = '2'; Label = '移除預裝軟體/遊戲 (debloat，進階)'; Action = { Invoke-Debloat } },
+        @{ Key = '3'; Label = '掃描已移除軟體的殘留資料夾 (進階)'; Action = { Invoke-OrphanScan } }
+    )
 }
 
 # --------------------------------------------------------------------------
@@ -716,23 +1094,14 @@ do {
     $choice = Read-Host "請選擇"
     try {
         switch ($choice) {
-            '1' { Show-Diagnosis }
-            '2' { Invoke-PowerHighPerf }
-            '3' { Invoke-CleanTemp }
-            '4' { Invoke-StartupManager }
-            '5' { Invoke-FlushDns }
-            '6' { Invoke-DisableServices }
-            '7' { Invoke-VisualEffects }
-            '8' { Invoke-Debloat }
-            '9' { Invoke-Restore }
+            '1' { Show-Diagnosis; Write-Host ""; Read-Host "按 Enter 回到主選單" | Out-Null }
+            '2' { Invoke-PerfMenu }
+            '3' { Invoke-SoftwareMenu }
+            '4' { Invoke-Restore; Write-Host ""; Read-Host "按 Enter 回到主選單" | Out-Null }
             '0' { Write-Host "再見。" }
             default { Write-Host "無效的選項，請重新輸入。" -ForegroundColor Red }
         }
     } catch {
         Write-Host ("發生錯誤: {0}" -f $_.Exception.Message) -ForegroundColor Red
-    }
-    if ($choice -ne '0') {
-        Write-Host ""
-        Read-Host "按 Enter 回到選單" | Out-Null
     }
 } while ($choice -ne '0')
