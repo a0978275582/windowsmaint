@@ -1,6 +1,6 @@
-# perf-tune — Windows 效能調整工作流
+# windowsmaint — Windows 效能調整與軟體管理工作流
 
-一支選單式 PowerShell 腳本，用來**診斷**與**調整** Windows 效能，並可**移除預裝軟體/遊戲**。
+一支選單式 PowerShell 腳本：**診斷**與**調整** Windows 效能，並**安裝/更新常用軟體、移除預裝軟體、清理殘留**。
 診斷為唯讀；每個會變更系統的動作都要當場確認，並自動備份以便還原。
 
 ## 功能（兩層選單）
@@ -34,8 +34,8 @@
 ### 方法 A：git clone（建議，備份會留存）
 
 ```powershell
-git clone https://github.com/a0978275582/perf-tune.git
-cd perf-tune
+git clone https://github.com/a0978275582/windowsmaint.git
+cd windowsmaint
 powershell -ExecutionPolicy Bypass -File .\perf-tune.ps1
 ```
 
@@ -44,8 +44,8 @@ powershell -ExecutionPolicy Bypass -File .\perf-tune.ps1
 ### 方法 B：一行下載後執行（下載到固定資料夾）
 
 ```powershell
-$dir = "$HOME\perf-tune"; New-Item -ItemType Directory -Force $dir | Out-Null
-irm "https://raw.githubusercontent.com/a0978275582/perf-tune/main/perf-tune.ps1" -OutFile "$dir\perf-tune.ps1"
+$dir = "$HOME\windowsmaint"; New-Item -ItemType Directory -Force $dir | Out-Null
+irm "https://raw.githubusercontent.com/a0978275582/windowsmaint/main/perf-tune.ps1" -OutFile "$dir\perf-tune.ps1"
 powershell -ExecutionPolicy Bypass -File "$dir\perf-tune.ps1"
 ```
 
