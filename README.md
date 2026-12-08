@@ -36,7 +36,7 @@
 ```powershell
 git clone https://github.com/a0978275582/windowsmaint.git
 cd windowsmaint
-powershell -ExecutionPolicy Bypass -File .\perf-tune.ps1
+powershell -ExecutionPolicy Bypass -File .\windowsmaint.ps1
 ```
 
 需要用到進階項目時，改用「以系統管理員身分」開啟 PowerShell 再執行同一行。
@@ -45,8 +45,8 @@ powershell -ExecutionPolicy Bypass -File .\perf-tune.ps1
 
 ```powershell
 $dir = "$HOME\windowsmaint"; New-Item -ItemType Directory -Force $dir | Out-Null
-irm "https://raw.githubusercontent.com/a0978275582/windowsmaint/main/perf-tune.ps1" -OutFile "$dir\perf-tune.ps1"
-powershell -ExecutionPolicy Bypass -File "$dir\perf-tune.ps1"
+irm "https://raw.githubusercontent.com/a0978275582/windowsmaint/main/windowsmaint.ps1" -OutFile "$dir\windowsmaint.ps1"
+powershell -ExecutionPolicy Bypass -File "$dir\windowsmaint.ps1"
 ```
 
 > ⚠️ 安全提醒：執行遠端腳本前，建議先打開看過內容。本專案只對你勾選的項目動作，
@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File "$dir\perf-tune.ps1"
 ### 只看診斷報告、不進選單
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\perf-tune.ps1 -ReportOnly
+powershell -ExecutionPolicy Bypass -File .\windowsmaint.ps1 -ReportOnly
 ```
 
 ## 還原
